@@ -11,6 +11,14 @@ import (
 	"github.com/Ajinx1/go-message-pattern-server/src/utility"
 )
 
+// maxFrameBytes caps the declared length of a single frame. Without a cap,
+// a desynced stream (e.g. a client whose length prefix counts characters
+// instead of UTF-8 bytes) can hand the reader arbitrary JSON bytes as the
+// next "length prefix" — digits from a payload (a 13-digit TIN reads as
+// ~2.5TB) become a make([]byte, N) that OOM-kills the process instantly
+// and silently. 16MB is far above any legitimate message.
+const maxFrameBytes = 16 << 20
+
 func (s *Server) handleConnection(conn net.Conn) {
 	defer func() {
 		s.connMu.Lock()
@@ -83,13 +91,17 @@ func (s *Server) handleConnection(conn net.Conn) {
 
 		msgLenStr := string(lengthBuf)
 		msgLen, err := strconv.Atoi(msgLenStr)
-		if err != nil || msgLen <= 0 {
+		if err != nil || msgLen <= 0 || msgLen > maxFrameBytes {
 			s.metrics.mu.Lock()
 			s.metrics.ErrorsTotal++
 			s.metrics.mu.Unlock()
 			s.sendError(conn, "unknown", fmt.Sprintf("Invalid length prefix: %s", msgLenStr))
-			// continue to next message (or connection likely unusable)
-			continue
+			utility.LogAndPrint(fmt.Sprintf("RPC: Invalid/oversized length prefix, closing desynced connection | RemoteAddr: %s | Prefix: %.32s",
+				conn.RemoteAddr().String(), msgLenStr))
+			// A bad prefix means the stream is desynced (mid-payload bytes
+			// being read as a header). The stream cannot recover — close and
+			// let the client reconnect cleanly.
+			return
 		}
 
 		// 2) Read exactly msgLen bytes
@@ -144,7 +156,12 @@ func (s *Server) handleConnection(conn net.Conn) {
 				s.metrics.ErrorsTotal++
 				s.metrics.mu.Unlock()
 				s.sendError(conn, "unknown", fmt.Sprintf("Invalid JSON: %v", err))
-				continue
+				utility.LogAndPrint(fmt.Sprintf("RPC: Non-JSON frame, closing desynced connection | RemoteAddr: %s",
+					conn.RemoteAddr().String()))
+				// Non-JSON body after a valid-looking prefix is the other
+				// symptom of a desynced stream — close rather than keep
+				// misreading it.
+				return
 			}
 
 			// Handle ping requests
